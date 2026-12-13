@@ -22,10 +22,25 @@
 ![GitHub Pages](https://img.shields.io/badge/GitHub%20Pages-222222?logo=githubpages)
 
 ## 数据更新 🔄
-推送github后，使用浏览器访问以刷新CDN缓存：
-```bash
-https://purge.jsdelivr.net/gh/shuping1939/scholarship-query@main/data/chunk_000.json
-```
+
+数据维护流程不变：只修改 `data/chunk_*.json`。
+
+推送后 GitHub Action 会自动：
+
+1. 从 `data/` 生成 `data_v2/`（瘦身 + 去缩进 + 重新切片）；
+2. 生成 `data_v2/manifest.json`（size / records / sha256）；
+3. 打不可变 tag，并用该 tag 从 CDN 拉取全部分片做 SHA-256 冒烟校验；
+4. 尝试 purge jsDelivr 缓存，并轮询各 CDN 的 `@main` manifest：
+   在窗口内（默认 3 分钟）全部刷新即成功；超时只输出 warning、不报红
+   （发布本身已成功；jsDelivr 分支缓存最长 12 小时）。
+
+需要手动全量刷新 CDN 时：Actions → **Build data v2** → **Run workflow**（选择 `main` 分支），
+可调整等待分钟数；即使 `data/` 无变化，也会执行刷新与传播验证。
+非 `main` 分支只能构建/预览，发布步骤会主动拒绝，避免把测试分支的提交推入 `main`。
+
+Web 端优先读取同源 `data_v2/`，外部 CDN 仅做兜底；小程序端按 manifest 从
+18 个数据域名加载（jsDelivr 边缘、raw 前缀代理、githack / statically）。
+契约见 `docs/data-contract.md`。
 
 
 

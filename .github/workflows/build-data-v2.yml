@@ -1,0 +1,144 @@
+name: Build data v2
+
+# 数据维护流程保持不变：data/ 仍是唯一数据源。
+# 本工作流在 data/ 变化后自动派生 data_v2/ + manifest，并打不可变 tag。
+#
+# 发布是"两段提交"：
+#   1) 提交 data_v2/chunk_*.json 并打 tag（tag 指向这份内容）
+#   2) 提交 manifest，version 指向第 1 步的 tag
+# 两个提交在本地完成后，用一次 git push --atomic 推送，避免 Netlify/Pages
+# 部署到「新分片 + 旧 manifest」的中间态。
+#
+# 注意：不要给 bot commit 加 [skip ci]。Netlify 会遵守该标记并跳过部署，
+# 导致 Web 端一直停留在旧数据。
+#
+# 触发关系：Auto Merge Data PRs 使用 GITHUB_TOKEN 合并 PR，而这种 push
+# 事件不会触发其他 workflow（GitHub 的防递归规则），所以 auto-merge.yml
+# 合并成功后会通过 workflow_dispatch（GITHUB_TOKEN 的例外）显式触发本工作流。
+# 手动补跑 / 全量刷新 CDN：Actions → Build data v2 → Run workflow。
+
+on:
+  push:
+    branches: [main]
+    # 注意：data_v2/** 不匹配 data/**，所以机器人提交不会触发本工作流。
+    # scripts/** 与 workflow 自身也触发，保证首次推送时能生成正式 manifest。
+    paths:
+      - 'data/**'
+      - 'scripts/**'
+      - '.github/workflows/build-data-v2.yml'
+  workflow_dispatch:
+    inputs:
+      propagation_timeout_minutes:
+        description: '手动全量刷新：等待 CDN 传播的最长分钟数（超时只告警，不报红）'
+        required: false
+        default: '3'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-data-v2
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # 只在开发主仓运行。kangningyuan/scholarship-query 是只读镜像：
+    # 镜像推送也会带 data/** 变更，若在这里再构建一次会生成另一套 bot commit
+    # 与 data-v2 tag，导致两个仓库分叉。
+    if: github.repository == 'shuping1939/scholarship-query'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          # Node 20 已 EOL；统一到当前 LTS，和 Action 的 Node 24 运行时一致
+          node-version: 24
+
+      - name: Build data_v2 chunks
+        run: node scripts/build-v2.js
+
+      - name: Decide whether to publish
+        id: decide
+        run: |
+          if [ ! -f data_v2/manifest.json ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          elif grep -q '"version": "main"' data_v2/manifest.json; then
+            # seed manifest：首次发布必须替换成真实 tag
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          elif git diff --quiet -- data_v2; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Refuse to publish from non-main ref
+        # 发布步骤会执行 git push --atomic origin HEAD:main。
+        # 如果从测试分支手动 dispatch，且该分支领先于 main，可能把测试提交快进推入 main。
+        # 因此只允许 refs/heads/main 真正发布；其它 ref 只能构建/预览，不能推送。
+        if: steps.decide.outputs.publish == 'true' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Build data v2 只能在 main 上发布，当前 ref 为 ${{ github.ref }}"
+          echo "请改为在 main 上运行，或把数据改动通过 PR 合并到 main 后再发布。"
+          exit 1
+
+      - name: Configure git
+        if: steps.decide.outputs.publish == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # 确保能识别上次运行可能已创建的 tag
+          git fetch --tags --force origin
+
+      - name: Commit chunks and tag
+        if: steps.decide.outputs.publish == 'true'
+        run: |
+          git add data_v2
+          # 只有分片内容变化时才需要新版本；manifest 会在下一步单独提交
+          # 注意：不要在这里 push，也不要用 [skip ci]；最后统一原子推送，
+          # 否则 Netlify 可能部署到「新分片 + 旧 manifest」的中间态。
+          if git diff --cached --quiet -- 'data_v2/chunk_*.json'; then
+            echo "分片无变化，沿用已有 tag 逻辑"
+          else
+            git commit -m "chore(data): rebuild data_v2 chunks"
+          fi
+          TAG="data-v2-$(date -u +%Y%m%dT%H%M%SZ)-${GITHUB_RUN_ID}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          if git rev-parse "$TAG" >/dev/null 2>&1; then
+            echo "tag $TAG 已存在，跳过创建"
+          else
+            git tag "$TAG"
+          fi
+
+      - name: Build manifest and commit
+        if: steps.decide.outputs.publish == 'true'
+        run: |
+          node scripts/build-manifest.js --version "$TAG" --source "${{ github.sha }}"
+          git add data_v2/manifest.json
+          git commit -m "chore(data): update manifest for $TAG"
+          # 一次原子推送：分片提交 + manifest 提交 + tag 同时生效
+          git push --atomic origin HEAD:main "refs/tags/$TAG"
+
+      - name: Smoke test
+        # 必检项用不可变 tag 校验分片；@main manifest 传播慢只告警，不让 workflow 变红。
+        # manifest 的 version 已由上一步写入本地文件，无需再传 --version。
+        if: steps.decide.outputs.publish == 'true'
+        run: node scripts/smoke-test.js
+
+      - name: Refresh CDN caches and verify propagation
+        # 发布已在前面完成（tag + manifest 已推送）。本步骤：
+        #   1) 调用 jsDelivr purge（文件 + 分支）；
+        #   2) 在窗口内轮询各域名的 @main manifest；
+        #   3) 全部刷新 → 成功；超时 → warning annotation，退出码仍为 0。
+        # jsDelivr 对 @main 的 purge 并不可靠（分支缓存最长 12 小时），
+        # 所以不能把传播慢当成发布失败。
+        # workflow_dispatch 时即使数据无变化也执行，作为「手动全量刷新」入口。
+        if: github.ref == 'refs/heads/main' && (steps.decide.outputs.publish == 'true' || github.event_name == 'workflow_dispatch')
+        env:
+          PROPAGATION_TIMEOUT_MINUTES: ${{ inputs.propagation_timeout_minutes || '3' }}
+        run: node scripts/refresh-cdn.js --timeout-minutes "$PROPAGATION_TIMEOUT_MINUTES"
